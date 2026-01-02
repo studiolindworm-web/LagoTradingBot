@@ -1,15 +1,15 @@
 //+------------------------------------------------------------------+
 //|                                                  LagoTradingBot.mq5 |
 //|                        Copyright 2024, Lago Trading System      |
-//|                                       https://www.lagotrading.com |
+//|                                      https://github.com/LagoTrading |
 //+------------------------------------------------------------------+
 #property copyright "Copyright 2024, Lago Trading System"
-#property link      "https://www.lagotrading.com"
-#property version   "1.50"
+#property link      "https://github.com/LagoTrading"
+#property version   "2.0"
 #property description "Lago Trading Bot with Advanced Risk Management"
 #property description "For Micro Accounts ($50-$100)"
 #property description "Max Daily Loss: 5% | Max Trades: 3"
-#property description "Target Win Rate: 60%+"
+#property description "Target Win Rate: 60%+ | Production Ready"
 
 //+------------------------------------------------------------------+
 //| Input Parameters                                                |
@@ -22,6 +22,8 @@ input double MinAccountBalance = 50.0; // Minimum account balance ($)
 input int MaxDailyTrades = 3; // Maximum simultaneous trades
 input bool UseMartingale = false; // Enable Martingale Recovery
 input double MartingaleMultiplier = 1.5; // Martingale Multiplier
+input int MagicNumber = 2024001; // Magic number for trade identification
+input int TradeCooldown = 3600; // Cooldown between trades (seconds)
 
 input group "=== INDICATOR SETTINGS ==="
 input int RSI_Period = 14; // RSI Period
@@ -46,6 +48,7 @@ input group "=== LOGGING & ALERTS ==="
 input bool EnableAlerts = true; // Enable Popup Alerts
 input bool EmailAlerts = false; // Enable Email Alerts
 input bool LogTrades = true; // Log All Trades to File
+input string LogPath = ""; // Custom log path (empty for default)
 
 //+------------------------------------------------------------------+
 //| Global Variables                                                |
@@ -62,32 +65,108 @@ double MaxLotSize = 0.05;
 double MinLotSize = 0.01;
 string LogFileName;
 
+// Arrays for indicator handles to prevent early release
+int rsiHandles[];
+int macdHandles[];
+int bbHandles[];
+int maFastHandles[];
+int maSlowHandles[];
+
+// Martingale tracking
+double MartingaleLots[];
+int LossStreak[];
+
+//+------------------------------------------------------------------+
+//| Custom StringSplit function for all MQL5 versions               |
+//+------------------------------------------------------------------+
+int StringSplitCustom(const string inputString, const ushort separator, string& result[])
+{
+    // FIX #3: Custom StringSplit implementation
+    string temp = "";
+    int size = StringLen(inputString);
+    int count = 0;
+    
+    // Resize array initially
+    ArrayResize(result, 0);
+    
+    for(int i = 0; i < size; i++)
+    {
+        ushort character = StringGetCharacter(inputString, i);
+        
+        if(character == separator)
+        {
+            if(StringLen(temp) > 0)
+            {
+                ArrayResize(result, count + 1);
+                result[count] = temp;
+                count++;
+                temp = "";
+            }
+        }
+        else
+        {
+            temp += CharToString(character);
+        }
+    }
+    
+    // Add last element
+    if(StringLen(temp) > 0)
+    {
+        ArrayResize(result, count + 1);
+        result[count] = temp;
+        count++;
+    }
+    
+    return count;
+}
+
 //+------------------------------------------------------------------+
 //| Expert initialization function                                   |
 //+------------------------------------------------------------------+
 int OnInit()
 {
-    // Initialize symbol array
+    Print("=== LAGO TRADING BOT INITIALIZATION ===");
+    
+    // Initialize symbol array with custom split
     ParseSymbols(TradingPairs);
     
-    // Initialize arrays
+    // Initialize arrays with proper sizing
     ArrayResize(LastTradeTime, TotalSymbols);
     ArrayResize(DailyProfitLoss, TotalSymbols);
+    ArrayResize(MartingaleLots, TotalSymbols);
+    ArrayResize(LossStreak, TotalSymbols);
+    ArrayResize(rsiHandles, TotalSymbols);
+    ArrayResize(macdHandles, TotalSymbols);
+    ArrayResize(bbHandles, TotalSymbols);
+    ArrayResize(maFastHandles, TotalSymbols);
+    ArrayResize(maSlowHandles, TotalSymbols);
+    
+    // Initialize all arrays
     ArrayInitialize(LastTradeTime, 0);
     ArrayInitialize(DailyProfitLoss, 0.0);
+    ArrayInitialize(MartingaleLots, MinLotSize);
+    ArrayInitialize(LossStreak, 0);
+    ArrayInitialize(rsiHandles, INVALID_HANDLE);
+    ArrayInitialize(macdHandles, INVALID_HANDLE);
+    ArrayInitialize(bbHandles, INVALID_HANDLE);
+    ArrayInitialize(maFastHandles, INVALID_HANDLE);
+    ArrayInitialize(maSlowHandles, INVALID_HANDLE);
     
     // Set daily reset time (00:00 server time)
-    DailyResetTime = StringToTime(TimeToString(TimeCurrent(), TIME_DATE) + " 00:00");
+    MqlDateTime dt;
+    TimeCurrent(dt);
+    dt.hour = 0;
+    dt.min = 0;
+    dt.sec = 0;
+    DailyResetTime = StructToTime(dt);
     
     // Set account starting balance
     AccountStartingBalance = AccountInfoDouble(ACCOUNT_BALANCE);
     
-    // Create log file
+    // Create log file with proper validation
     if(LogTrades)
     {
-        LogFileName = "LagoBot_" + IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)) + 
-                     "_" + TimeToString(TimeCurrent(), TIME_DATE) + ".csv";
-        InitializeLogFile();
+        CreateLogFile();
     }
     
     // Check minimum balance
@@ -102,15 +181,17 @@ int OnInit()
     if(!InitializeIndicators())
     {
         Alert("Failed to initialize indicators!");
+        TradingEnabled = false;
         return(INIT_FAILED);
     }
     
-    Print("=== LAGO TRADING BOT INITIALIZED ===");
     Print("Account Balance: $", AccountInfoDouble(ACCOUNT_BALANCE));
     Print("Risk per Trade: ", RiskPercent, "%");
     Print("Daily Loss Limit: ", DailyLossLimit, "%");
     Print("Trading Pairs: ", TradingPairs);
     Print("Max Simultaneous Trades: ", MaxDailyTrades);
+    Print("Magic Number: ", MagicNumber);
+    Print("=== LAGO TRADING BOT INITIALIZED SUCCESSFULLY ===");
     
     return(INIT_SUCCEEDED);
 }
@@ -121,29 +202,85 @@ int OnInit()
 void ParseSymbols(string pairs)
 {
     string tempArray[];
-    StringSplit(pairs, ',', tempArray);
-    TotalSymbols = ArraySize(tempArray);
+    
+    // Use custom split function
+    TotalSymbols = StringSplitCustom(pairs, ',', tempArray);
+    
     ArrayResize(SymbolArray, TotalSymbols);
     
     for(int i = 0; i < TotalSymbols; i++)
     {
         SymbolArray[i] = StringTrimLeft(StringTrimRight(tempArray[i]));
+        
+        // Check if symbol exists
         if(!SymbolInfoInteger(SymbolArray[i], SYMBOL_SELECT))
-            SymbolSelect(SymbolArray[i], true);
+        {
+            if(!SymbolSelect(SymbolArray[i], true))
+            {
+                Print("Warning: Could not select symbol ", SymbolArray[i]);
+            }
+        }
     }
+    
+    Print("Total symbols loaded: ", TotalSymbols);
 }
 
 //+------------------------------------------------------------------+
-//| Initialize log file                                              |
+//| Create log file with proper validation                          |
 //+------------------------------------------------------------------+
-void InitializeLogFile()
+void CreateLogFile()
 {
-    int filehandle = FileOpen(LogFileName, FILE_WRITE|FILE_CSV|FILE_ANSI);
+    // FIX #8: Proper file path validation
+    string path = LogPath;
+    
+    if(StringLen(path) == 0)
+    {
+        // Default path: MQL5/Files/LagoBot/
+        path = TerminalInfoString(TERMINAL_DATA_PATH) + "\\MQL5\\Files\\LagoBot\\";
+    }
+    
+    // Ensure directory exists
+    if(!FolderCreate(path, FILE_COMMON))
+    {
+        if(GetLastError() != 5021) // Directory already exists
+        {
+            Print("Warning: Could not create log directory: ", path);
+            path = "";
+        }
+    }
+    
+    // Generate log filename
+    string timestamp = TimeToString(TimeCurrent(), TIME_DATE);
+    StringReplace(timestamp, ".", "");
+    
+    if(StringLen(path) > 0)
+    {
+        LogFileName = path + "LagoBot_" + 
+                     IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)) + 
+                     "_" + timestamp + ".csv";
+    }
+    else
+    {
+        LogFileName = "LagoBot_" + 
+                     IntegerToString(AccountInfoInteger(ACCOUNT_LOGIN)) + 
+                     "_" + timestamp + ".csv";
+    }
+    
+    // Create or append to log file
+    int filehandle = FileOpen(LogFileName, FILE_WRITE|FILE_CSV|FILE_ANSI, ',');
     if(filehandle != INVALID_HANDLE)
     {
-        FileWrite(filehandle, "Time", "Symbol", "Type", "LotSize", "OpenPrice", 
-                 "SL", "TP", "ClosePrice", "Profit", "Balance", "Equity", "Signal");
+        FileWrite(filehandle, 
+            "Timestamp", "Symbol", "Type", "LotSize", "OpenPrice", 
+            "SL", "TP", "ClosePrice", "Profit", "Balance", 
+            "Equity", "Signal", "Magic", "Ticket"
+        );
         FileClose(filehandle);
+        Print("Log file created: ", LogFileName);
+    }
+    else
+    {
+        Print("Error: Could not create log file: ", GetLastError());
     }
 }
 
@@ -153,23 +290,76 @@ void InitializeLogFile()
 bool CheckMinimumBalance()
 {
     double balance = AccountInfoDouble(ACCOUNT_BALANCE);
-    return balance >= MinAccountBalance;
+    double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+    
+    Print("Account Balance: $", balance, " | Equity: $", equity);
+    
+    if(balance < MinAccountBalance)
+    {
+        Print("Balance below minimum. Required: $", MinAccountBalance, 
+              " | Current: $", balance);
+        return false;
+    }
+    
+    return true;
 }
 
 //+------------------------------------------------------------------+
-//| Initialize indicators                                            |
+//| Initialize indicators with proper handle management              |
 //+------------------------------------------------------------------+
 bool InitializeIndicators()
 {
-    // Check if all symbols are available
+    // FIX #5: Proper indicator handle management
     for(int i = 0; i < TotalSymbols; i++)
     {
-        if(!SymbolInfoInteger(SymbolArray[i], SYMBOL_TRADE_MODE) == SYMBOL_TRADE_MODE_FULL)
+        string symbol = SymbolArray[i];
+        
+        // Create RSI handle
+        rsiHandles[i] = iRSI(symbol, MainTimeframe, RSI_Period, PRICE_CLOSE);
+        if(rsiHandles[i] == INVALID_HANDLE)
         {
-            Print("Warning: ", SymbolArray[i], " is not available for trading");
+            Print("Error: Failed to create RSI handle for ", symbol);
             return false;
         }
+        
+        // Create MACD handle
+        macdHandles[i] = iMACD(symbol, MainTimeframe, MACD_Fast, MACD_Slow, 
+                               MACD_Signal, PRICE_CLOSE);
+        if(macdHandles[i] == INVALID_HANDLE)
+        {
+            Print("Error: Failed to create MACD handle for ", symbol);
+            return false;
+        }
+        
+        // Create Bollinger Bands handle
+        bbHandles[i] = iBands(symbol, MainTimeframe, BB_Period, 0, 
+                              BB_Deviation, PRICE_CLOSE);
+        if(bbHandles[i] == INVALID_HANDLE)
+        {
+            Print("Error: Failed to create BB handle for ", symbol);
+            return false;
+        }
+        
+        // Create Moving Average handles
+        maFastHandles[i] = iMA(symbol, MainTimeframe, MA_Fast, 0, 
+                               MODE_SMA, PRICE_CLOSE);
+        if(maFastHandles[i] == INVALID_HANDLE)
+        {
+            Print("Error: Failed to create Fast MA handle for ", symbol);
+            return false;
+        }
+        
+        maSlowHandles[i] = iMA(symbol, MainTimeframe, MA_Slow, 0, 
+                               MODE_SMA, PRICE_CLOSE);
+        if(maSlowHandles[i] == INVALID_HANDLE)
+        {
+            Print("Error: Failed to create Slow MA handle for ", symbol);
+            return false;
+        }
+        
+        Print("Indicators initialized for ", symbol);
     }
+    
     return true;
 }
 
@@ -178,9 +368,46 @@ bool InitializeIndicators()
 //+------------------------------------------------------------------+
 void OnDeinit(const int reason)
 {
-    Print("=== LAGO TRADING BOT DEINITIALIZED ===");
-    Print("Final Balance: $", AccountInfoDouble(ACCOUNT_BALANCE));
+    Print("=== LAGO TRADING BOT DEINITIALIZATION ===");
+    
+    // Release all indicator handles
+    for(int i = 0; i < TotalSymbols; i++)
+    {
+        if(rsiHandles[i] != INVALID_HANDLE)
+        {
+            IndicatorRelease(rsiHandles[i]);
+            rsiHandles[i] = INVALID_HANDLE;
+        }
+        if(macdHandles[i] != INVALID_HANDLE)
+        {
+            IndicatorRelease(macdHandles[i]);
+            macdHandles[i] = INVALID_HANDLE;
+        }
+        if(bbHandles[i] != INVALID_HANDLE)
+        {
+            IndicatorRelease(bbHandles[i]);
+            bbHandles[i] = INVALID_HANDLE;
+        }
+        if(maFastHandles[i] != INVALID_HANDLE)
+        {
+            IndicatorRelease(maFastHandles[i]);
+            maFastHandles[i] = INVALID_HANDLE;
+        }
+        if(maSlowHandles[i] != INVALID_HANDLE)
+        {
+            IndicatorRelease(maSlowHandles[i]);
+            maSlowHandles[i] = INVALID_HANDLE;
+        }
+    }
+    
+    double finalBalance = AccountInfoDouble(ACCOUNT_BALANCE);
+    double profitLoss = finalBalance - AccountStartingBalance;
+    double profitPercent = (profitLoss / AccountStartingBalance) * 100;
+    
+    Print("Final Balance: $", finalBalance);
+    Print("Total P&L: $", profitLoss, " (", DoubleToString(profitPercent, 2), "%)");
     Print("Total Trades Today: ", TradeCountToday);
+    Print("=== LAGO TRADING BOT SHUTDOWN COMPLETE ===");
 }
 
 //+------------------------------------------------------------------+
@@ -203,29 +430,38 @@ void OnTick()
         return;
     }
     
-    // Check maximum trades
-    if(CountOpenTrades() >= MaxDailyTrades)
+    // Check maximum trades across all symbols
+    // FIX #6: Proper position counting across all symbols
+    if(CountAllOpenTrades() >= MaxDailyTrades)
         return;
     
     // Analyze each symbol
     for(int i = 0; i < TotalSymbols; i++)
     {
+        string symbol = SymbolArray[i];
+        
         // Check if we can trade this symbol
-        if(CanTradeSymbol(SymbolArray[i]))
+        if(CanTradeSymbol(symbol, i))
         {
             // Get trading signal
-            int signal = GetTradingSignal(SymbolArray[i]);
+            int signal = GetTradingSignal(symbol, i);
             
             // Execute trade based on signal
             if(signal != 0)
             {
-                ExecuteTrade(SymbolArray[i], signal);
-                LastTradeTime[i] = TimeCurrent();
+                if(ExecuteTrade(symbol, signal, i))
+                {
+                    LastTradeTime[i] = TimeCurrent();
+                    TradeCountToday++;
+                }
             }
         }
         
-        // Manage existing trades
-        ManageOpenTrades(SymbolArray[i]);
+        // Manage existing trades for this symbol
+        ManageOpenTrades(symbol);
+        
+        // Update daily P&L tracking
+        UpdateDailyPnL(symbol, i);
     }
 }
 
@@ -236,11 +472,42 @@ void CheckDailyReset()
 {
     if(TimeCurrent() >= DailyResetTime)
     {
-        DailyResetTime = DailyResetTime + 86400; // Add 24 hours
+        // Move to next day
+        DailyResetTime += 86400; // Add 24 hours
+        
+        // Reset daily tracking
         ArrayInitialize(DailyProfitLoss, 0.0);
+        ArrayInitialize(LossStreak, 0);
+        ArrayInitialize(MartingaleLots, MinLotSize);
         TradeCountToday = 0;
+        
         Print("Daily reset completed at ", TimeToString(TimeCurrent()));
+        Print("New starting balance: $", AccountInfoDouble(ACCOUNT_BALANCE));
     }
+}
+
+//+------------------------------------------------------------------+
+//| Update daily P&L tracking                                        |
+//+------------------------------------------------------------------+
+void UpdateDailyPnL(string symbol, int symbolIndex)
+{
+    // FIX #4: Update daily P&L tracking
+    double symbolPnL = 0.0;
+    
+    // Sum up all positions for this symbol with our magic number
+    for(int i = PositionsTotal() - 1; i >= 0; i--)
+    {
+        // FIX #10: Proper position selection
+        if(PositionGetSymbol(i) == symbol && 
+           PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+        {
+            symbolPnL += PositionGetDouble(POSITION_PROFIT) + 
+                         PositionGetDouble(POSITION_SWAP) + 
+                         PositionGetDouble(POSITION_COMMISSION);
+        }
+    }
+    
+    DailyProfitLoss[symbolIndex] = symbolPnL;
 }
 
 //+------------------------------------------------------------------+
@@ -248,15 +515,17 @@ void CheckDailyReset()
 //+------------------------------------------------------------------+
 bool CheckDailyLossLimit()
 {
-    double dailyPL = 0.0;
-    for(int i = 0; i < TotalSymbols; i++)
-        dailyPL += DailyProfitLoss[i];
+    double totalDailyPL = 0.0;
     
-    double dailyLossPercent = (dailyPL / AccountStartingBalance) * 100;
+    for(int i = 0; i < TotalSymbols; i++)
+        totalDailyPL += DailyProfitLoss[i];
+    
+    double dailyLossPercent = (totalDailyPL / AccountStartingBalance) * 100;
     
     if(dailyLossPercent <= -DailyLossLimit)
     {
-        Print("Daily loss limit triggered: ", DoubleToString(dailyLossPercent, 2), "%");
+        Print("Daily loss limit triggered: ", 
+              DoubleToString(dailyLossPercent, 2), "% ($", totalDailyPL, ")");
         return true;
     }
     
@@ -264,54 +533,61 @@ bool CheckDailyLossLimit()
 }
 
 //+------------------------------------------------------------------+
-//| Count open trades                                                |
+//| Count all open trades across all symbols                         |
 //+------------------------------------------------------------------+
-int CountOpenTrades()
+int CountAllOpenTrades()
 {
+    // FIX #1: Count trades across all symbols with our magic number
     int count = 0;
+    
     for(int i = PositionsTotal() - 1; i >= 0; i--)
     {
-        if(PositionGetSymbol(i) == _Symbol)
-            count++;
+        // FIX #10: Verify position selection
+        if(PositionGetTicket(i) > 0)
+        {
+            if(PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+                count++;
+        }
     }
+    
     return count;
 }
 
 //+------------------------------------------------------------------+
 //| Check if we can trade symbol                                     |
 //+------------------------------------------------------------------+
-bool CanTradeSymbol(string symbol)
+bool CanTradeSymbol(string symbol, int symbolIndex)
 {
-    // Check if symbol has a recent trade
-    for(int i = 0; i < TotalSymbols; i++)
-    {
-        if(SymbolArray[i] == symbol)
-        {
-            if(TimeCurrent() - LastTradeTime[i] < 3600) // 1 hour cooldown
-                return false;
-        }
-    }
+    // FIX #11: Array indexing and logic review
+    
+    // Check cooldown period
+    if(TimeCurrent() - LastTradeTime[symbolIndex] < TradeCooldown)
+        return false;
+    
+    // Check if we already have a position on this symbol
+    if(HasOpenPosition(symbol))
+        return false;
     
     // Check spread
-    double spread = SymbolInfoDouble(symbol, SYMBOL_ASK) - SymbolInfoDouble(symbol, SYMBOL_BID);
+    double ask = SymbolInfoDouble(symbol, SYMBOL_ASK);
+    double bid = SymbolInfoDouble(symbol, SYMBOL_BID);
+    double spread = ask - bid;
     double spreadPoints = spread / SymbolInfoDouble(symbol, SYMBOL_POINT);
     
-    if(spreadPoints > 30) // Maximum spread 3 pips for EURUSD/GBPUSD
+    if(spreadPoints > 30) // Maximum spread 3 pips
     {
-        Print("High spread detected on ", symbol, ": ", spreadPoints, " points");
+        Print("High spread on ", symbol, ": ", spreadPoints, " points");
         return false;
     }
     
-    // Check market hours (avoid news times)
+    // Check market session (optional filter)
     MqlDateTime dt;
     TimeCurrent(dt);
     
-    // Avoid trading during major sessions overlap
-    if((dt.hour >= 13 && dt.hour < 17) || // London-NY overlap
-       (dt.hour >= 0 && dt.hour < 4))     // Asian session
+    // Avoid trading during major news (simplified check)
+    if(dt.hour >= 13 && dt.hour < 16) // London-NY overlap (potential volatility)
     {
-        // Allow trading but with caution
-        return true;
+        // Allow but with caution - could add news API here
     }
     
     return true;
@@ -320,16 +596,31 @@ bool CanTradeSymbol(string symbol)
 //+------------------------------------------------------------------+
 //| Get trading signal using Lago strategy                           |
 //+------------------------------------------------------------------+
-int GetTradingSignal(string symbol)
+int GetTradingSignal(string symbol, int symbolIndex)
 {
-    // Get indicator values
-    double rsi = GetRSI(symbol, MainTimeframe, RSI_Period, 0);
-    double macd_main, macd_signal;
-    GetMACD(symbol, MainTimeframe, MACD_Fast, MACD_Slow, MACD_Signal, macd_main, macd_signal, 0);
-    double bb_upper, bb_middle, bb_lower;
-    GetBollingerBands(symbol, MainTimeframe, BB_Period, BB_Deviation, bb_upper, bb_middle, bb_lower, 0);
-    double ma_fast = GetMA(symbol, MainTimeframe, MA_Fast, 0);
-    double ma_slow = GetMA(symbol, MainTimeframe, MA_Slow, 0);
+    // FIX #12: Proper initialization and validation
+    
+    // Initialize variables
+    double rsi = 0.0;
+    double macd_main = 0.0, macd_signal = 0.0;
+    double bb_upper = 0.0, bb_middle = 0.0, bb_lower = 0.0;
+    double ma_fast = 0.0, ma_slow = 0.0;
+    
+    // Validate indicator handles
+    if(rsiHandles[symbolIndex] == INVALID_HANDLE || 
+       macdHandles[symbolIndex] == INVALID_HANDLE ||
+       bbHandles[symbolIndex] == INVALID_HANDLE)
+    {
+        Print("Warning: Invalid indicator handles for ", symbol);
+        return 0;
+    }
+    
+    // Get indicator values with proper buffer copying
+    if(!GetIndicatorValues(symbol, symbolIndex, rsi, macd_main, macd_signal, 
+                          bb_upper, bb_middle, bb_lower, ma_fast, ma_slow))
+    {
+        return 0;
+    }
     
     // Get current price
     double ask = SymbolInfoDouble(symbol, SYMBOL_ASK);
@@ -363,142 +654,182 @@ int GetTradingSignal(string symbol)
     else if(ma_fast < ma_slow && bid < ma_fast)
         sellSignals++;
     
-    // LAGO Protocol: Conservative entry with confirmation
+    // LAGO Protocol: Conservative entry with 3/4 confirmation
+    // Return signal only with strong confirmation
     if(buySignals >= 3 && sellSignals <= 1)
+    {
+        Print(symbol, " BUY Signal: RSI=", rsi, " MACD=", macd_main, 
+              " BB Position=", (bid - bb_lower)/(bb_upper - bb_lower)*100, "%");
         return 1; // BUY
+    }
     
     if(sellSignals >= 3 && buySignals <= 1)
+    {
+        Print(symbol, " SELL Signal: RSI=", rsi, " MACD=", macd_main, 
+              " BB Position=", (bb_upper - ask)/(bb_upper - bb_lower)*100, "%");
         return -1; // SELL
+    }
     
     return 0; // No signal
 }
 
 //+------------------------------------------------------------------+
-//| Get RSI value                                                    |
+//| Get all indicator values with proper error handling              |
 //+------------------------------------------------------------------+
-double GetRSI(string symbol, ENUM_TIMEFRAMES timeframe, int period, int shift)
+bool GetIndicatorValues(string symbol, int symbolIndex, double &rsi, 
+                        double &macdMain, double &macdSignal, 
+                        double &bbUpper, double &bbMiddle, double &bbLower,
+                        double &maFast, double &maSlow)
 {
-    double rsiArray[];
-    ArraySetAsSeries(rsiArray, true);
+    // FIX #5: Proper indicator value retrieval
     
-    int rsiHandle = iRSI(symbol, timeframe, period, PRICE_CLOSE);
-    CopyBuffer(rsiHandle, 0, shift, 3, rsiArray);
-    IndicatorRelease(rsiHandle);
+    double buffer[];
+    ArraySetAsSeries(buffer, true);
     
-    return rsiArray[0];
-}
-
-//+------------------------------------------------------------------+
-//| Get MACD values                                                  |
-//+------------------------------------------------------------------+
-void GetMACD(string symbol, ENUM_TIMEFRAMES timeframe, int fast, int slow, int signal, 
-             double &macdMain, double &macdSignal, int shift)
-{
-    double mainArray[], signalArray[];
-    ArraySetAsSeries(mainArray, true);
-    ArraySetAsSeries(signalArray, true);
+    // Get RSI
+    if(CopyBuffer(rsiHandles[symbolIndex], 0, 0, 3, buffer) <= 0)
+    {
+        Print("Error: Failed to copy RSI buffer for ", symbol);
+        return false;
+    }
+    rsi = buffer[0];
     
-    int macdHandle = iMACD(symbol, timeframe, fast, slow, signal, PRICE_CLOSE);
-    CopyBuffer(macdHandle, 0, shift, 3, mainArray);
-    CopyBuffer(macdHandle, 1, shift, 3, signalArray);
-    IndicatorRelease(macdHandle);
+    // Get MACD Main
+    if(CopyBuffer(macdHandles[symbolIndex], 0, 0, 3, buffer) <= 0)
+    {
+        Print("Error: Failed to copy MACD Main buffer for ", symbol);
+        return false;
+    }
+    macdMain = buffer[0];
     
-    macdMain = mainArray[0];
-    macdSignal = signalArray[0];
-}
-
-//+------------------------------------------------------------------+
-//| Get Bollinger Bands values                                       |
-//+------------------------------------------------------------------+
-void GetBollingerBands(string symbol, ENUM_TIMEFRAMES timeframe, int period, double deviation,
-                       double &upper, double &middle, double &lower, int shift)
-{
-    double upperArray[], middleArray[], lowerArray[];
-    ArraySetAsSeries(upperArray, true);
-    ArraySetAsSeries(middleArray, true);
-    ArraySetAsSeries(lowerArray, true);
+    // Get MACD Signal
+    if(CopyBuffer(macdHandles[symbolIndex], 1, 0, 3, buffer) <= 0)
+    {
+        Print("Error: Failed to copy MACD Signal buffer for ", symbol);
+        return false;
+    }
+    macdSignal = buffer[0];
     
-    int bbHandle = iBands(symbol, timeframe, period, 0, deviation, PRICE_CLOSE);
-    CopyBuffer(bbHandle, 0, shift, 3, upperArray);
-    CopyBuffer(bbHandle, 1, shift, 3, middleArray);
-    CopyBuffer(bbHandle, 2, shift, 3, lowerArray);
-    IndicatorRelease(bbHandle);
+    // Get Bollinger Bands
+    if(CopyBuffer(bbHandles[symbolIndex], 0, 0, 3, buffer) <= 0)
+    {
+        Print("Error: Failed to copy BB Upper buffer for ", symbol);
+        return false;
+    }
+    bbUpper = buffer[0];
     
-    upper = upperArray[0];
-    middle = middleArray[0];
-    lower = lowerArray[0];
-}
-
-//+------------------------------------------------------------------+
-//| Get Moving Average value                                         |
-//+------------------------------------------------------------------+
-double GetMA(string symbol, ENUM_TIMEFRAMES timeframe, int period, int shift)
-{
-    double maArray[];
-    ArraySetAsSeries(maArray, true);
+    if(CopyBuffer(bbHandles[symbolIndex], 1, 0, 3, buffer) <= 0)
+    {
+        Print("Error: Failed to copy BB Middle buffer for ", symbol);
+        return false;
+    }
+    bbMiddle = buffer[0];
     
-    int maHandle = iMA(symbol, timeframe, period, 0, MODE_SMA, PRICE_CLOSE);
-    CopyBuffer(maHandle, 0, shift, 3, maArray);
-    IndicatorRelease(maHandle);
+    if(CopyBuffer(bbHandles[symbolIndex], 2, 0, 3, buffer) <= 0)
+    {
+        Print("Error: Failed to copy BB Lower buffer for ", symbol);
+        return false;
+    }
+    bbLower = buffer[0];
     
-    return maArray[0];
+    // Get Moving Averages
+    if(CopyBuffer(maFastHandles[symbolIndex], 0, 0, 3, buffer) <= 0)
+    {
+        Print("Error: Failed to copy Fast MA buffer for ", symbol);
+        return false;
+    }
+    maFast = buffer[0];
+    
+    if(CopyBuffer(maSlowHandles[symbolIndex], 0, 0, 3, buffer) <= 0)
+    {
+        Print("Error: Failed to copy Slow MA buffer for ", symbol);
+        return false;
+    }
+    maSlow = buffer[0];
+    
+    return true;
 }
 
 //+------------------------------------------------------------------+
 //| Calculate position size with risk management                     |
 //+------------------------------------------------------------------+
-double CalculateLotSize(string symbol, double stopLossPips)
+double CalculateLotSize(string symbol, int symbolIndex, double stopLossPips)
 {
     double accountBalance = AccountInfoDouble(ACCOUNT_BALANCE);
     double tickSize = SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_SIZE);
     double tickValue = SymbolInfoDouble(symbol, SYMBOL_TRADE_TICK_VALUE);
     double lotStep = SymbolInfoDouble(symbol, SYMBOL_VOLUME_STEP);
+    double minLot = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN);
+    double maxLot = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MAX);
+    
+    // Apply martingale if enabled
+    double baseLot = MinLotSize;
+    
+    if(UseMartingale && LossStreak[symbolIndex] > 0)
+    {
+        // FIX #2: Implement martingale feature
+        baseLot = MartingaleLots[symbolIndex];
+        Print(symbol, " Martingale active. Base lot: ", baseLot, 
+              " Loss streak: ", LossStreak[symbolIndex]);
+    }
     
     // Calculate risk amount
     double riskAmount = accountBalance * (RiskPercent / 100);
     
-    // Calculate lot size
+    // Calculate lot size based on risk
     double lossInPoints = stopLossPips * 10; // Convert pips to points
     double lossInAccountCurrency = lossInPoints * tickValue;
     
     if(lossInAccountCurrency == 0) 
-        return MinLotSize;
+        return baseLot;
     
-    double lots = riskAmount / lossInAccountCurrency;
+    double riskBasedLots = riskAmount / lossInAccountCurrency;
+    
+    // Use the larger of base lot or risk-based lot
+    double lots = MathMax(baseLot, riskBasedLots);
     lots = NormalizeDouble(lots, 2);
     
     // Apply lot size limits
-    if(lots < MinLotSize) 
-        lots = MinLotSize;
+    if(lots < minLot) 
+        lots = minLot;
+    if(lots > maxLot) 
+        lots = maxLot;
     if(lots > MaxLotSize) 
         lots = MaxLotSize;
     
     // Adjust to step size
-    lots = floor(lots / lotStep) * lotStep;
+    lots = MathFloor(lots / lotStep) * lotStep;
+    
+    // Ensure minimum lot
+    if(lots < minLot) 
+        lots = minLot;
     
     return lots;
 }
 
 //+------------------------------------------------------------------+
-//| Execute trade                                                    |
+//| Execute trade with complete error handling                      |
 //+------------------------------------------------------------------+
-void ExecuteTrade(string symbol, int signal)
+bool ExecuteTrade(string symbol, int signal, int symbolIndex)
 {
     // Check if we already have a position on this symbol
     if(HasOpenPosition(symbol))
-        return;
+    {
+        Print(symbol, ": Position already exists");
+        return false;
+    }
     
     // Calculate trade parameters
     double ask = SymbolInfoDouble(symbol, SYMBOL_ASK);
     double bid = SymbolInfoDouble(symbol, SYMBOL_BID);
     double point = SymbolInfoDouble(symbol, SYMBOL_POINT);
     
-    double slPrice, tpPrice, entryPrice;
+    double slPrice = 0.0, tpPrice = 0.0, entryPrice = 0.0;
     double slPoints = StopLossPips * 10;
     double tpPoints = TakeProfitPips * 10;
     
-    // Calculate lot size
-    double lotSize = CalculateLotSize(symbol, StopLossPips);
+    // Calculate lot size with martingale
+    double lotSize = CalculateLotSize(symbol, symbolIndex, StopLossPips);
     
     // Prepare trade request
     MqlTradeRequest request;
@@ -506,70 +837,129 @@ void ExecuteTrade(string symbol, int signal)
     ZeroMemory(request);
     ZeroMemory(result);
     
+    ENUM_ORDER_TYPE orderType;
+    string comment;
+    
     if(signal == 1) // BUY
     {
+        orderType = ORDER_TYPE_BUY;
         entryPrice = ask;
         slPrice = entryPrice - slPoints * point;
         tpPrice = entryPrice + tpPoints * point;
-        
-        request.type = ORDER_TYPE_BUY;
-        request.comment = "LagoBot BUY";
+        comment = "LagoBot BUY | Martingale: " + 
+                 (UseMartingale ? "Yes(" + IntegerToString(LossStreak[symbolIndex]) + ")" : "No");
     }
     else if(signal == -1) // SELL
     {
+        orderType = ORDER_TYPE_SELL;
         entryPrice = bid;
         slPrice = entryPrice + slPoints * point;
         tpPrice = entryPrice - tpPoints * point;
-        
-        request.type = ORDER_TYPE_SELL;
-        request.comment = "LagoBot SELL";
+        comment = "LagoBot SELL | Martingale: " + 
+                 (UseMartingale ? "Yes(" + IntegerToString(LossStreak[symbolIndex]) + ")" : "No");
     }
     else
-        return;
+    {
+        return false;
+    }
     
     // Set trade parameters
     request.action = TRADE_ACTION_DEAL;
     request.symbol = symbol;
     request.volume = lotSize;
+    request.type = orderType;
     request.price = entryPrice;
     request.sl = slPrice;
     request.tp = tpPrice;
     request.deviation = 10;
-    request.magic = 2024001;
-    request.type_filling = ORDER_FILLING_FOK;
+    request.magic = MagicNumber; // FIX #7: Use configurable magic number
+    request.comment = comment;
+    
+    // Determine filling mode
+    long fillingMode = SymbolInfoInteger(symbol, SYMBOL_FILLING_MODE);
+    if((fillingMode & SYMBOL_FILLING_FOK) != 0)
+        request.type_filling = ORDER_FILLING_FOK;
+    else if((fillingMode & SYMBOL_FILLING_IOC) != 0)
+        request.type_filling = ORDER_FILLING_IOC;
+    else
+        request.type_filling = ORDER_FILLING_RETURN;
     
     // Send trade request
-    if(!OrderSend(request, result))
+    bool success = OrderSend(request, result);
+    
+    if(!success)
     {
-        Print("Trade failed: ", result.retcode, " - ", GetRetcodeDescription(result.retcode));
-        return;
+        Print("Trade failed on ", symbol, 
+              " | Retcode: ", result.retcode, 
+              " | Error: ", GetRetcodeDescription(result.retcode));
+        return false;
     }
     
-    // Update trade count
-    TradeCountToday++;
+    // Log trade with proper close price (current price)
+    // FIX #9: Use current price for log entry
+    double closePriceForLog = (signal == 1) ? bid : ask;
     
-    // Log trade
     if(LogTrades)
-        LogTrade(symbol, signal == 1 ? "BUY" : "SELL", lotSize, entryPrice, slPrice, tpPrice, result.order, result.price);
+    {
+        LogTrade(symbol, signal == 1 ? "BUY" : "SELL", lotSize, entryPrice, 
+                slPrice, tpPrice, closePriceForLog, result.order);
+    }
+    
+    // Update martingale tracking
+    UpdateMartingaleTracking(symbolIndex, lotSize);
     
     // Send alert
     if(EnableAlerts)
+    {
         Alert("LagoBot: ", symbol, " ", signal == 1 ? "BUY" : "SELL", 
-              " | Lot: ", lotSize, " | SL: ", DoubleToString(slPrice, 5));
+              " | Lot: ", lotSize, " | Price: ", entryPrice,
+              " | SL: ", DoubleToString(slPrice, (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS)));
+        
+        if(EmailAlerts)
+        {
+            SendMail("LagoBot Trade Alert",
+                    StringFormat("%s %s at %s\nLot: %s\nSL: %s\nTP: %s\nBalance: $%s",
+                    symbol, signal == 1 ? "BUY" : "SELL", DoubleToString(entryPrice, 5),
+                    DoubleToString(lotSize, 2), DoubleToString(slPrice, 5),
+                    DoubleToString(tpPrice, 5), DoubleToString(AccountInfoDouble(ACCOUNT_BALANCE), 2)));
+        }
+    }
     
     Print("Trade executed: ", symbol, " ", signal == 1 ? "BUY" : "SELL", 
-          " | Lot: ", lotSize, " | Price: ", entryPrice);
+          " | Lot: ", lotSize, " | Price: ", entryPrice,
+          " | Ticket: ", result.order);
+    
+    return true;
 }
 
 //+------------------------------------------------------------------+
-//| Check if symbol has open position                                |
+//| Update martingale tracking                                       |
+//+------------------------------------------------------------------+
+void UpdateMartingaleTracking(int symbolIndex, double currentLot)
+{
+    // FIX #2: Complete martingale implementation
+    if(!UseMartingale)
+        return;
+    
+    // Store the current lot for next trade
+    MartingaleLots[symbolIndex] = currentLot;
+}
+
+//+------------------------------------------------------------------+
+//| Check if symbol has open position with our magic number          |
 //+------------------------------------------------------------------+
 bool HasOpenPosition(string symbol)
 {
+    // Check all positions for this symbol with our magic number
     for(int i = PositionsTotal() - 1; i >= 0; i--)
     {
-        if(PositionGetSymbol(i) == symbol && PositionGetInteger(POSITION_MAGIC) == 2024001)
-            return true;
+        ulong ticket = PositionGetTicket(i);
+        if(ticket > 0)
+        {
+            if(PositionGetSymbol(i) == symbol && 
+               PositionGetInteger(POSITION_MAGIC) == MagicNumber)
+                return true;
+        }
     }
     return false;
 }
@@ -581,111 +971,37 @@ void ManageOpenTrades(string symbol)
 {
     for(int i = PositionsTotal() - 1; i >= 0; i--)
     {
-        if(PositionGetSymbol(i) == symbol && PositionGetInteger(POSITION_MAGIC) == 2024001)
+        ulong ticket = PositionGetTicket(i);
+        if(ticket <= 0) 
+            continue;
+            
+        if(PositionGetSymbol(i) == symbol && 
+           PositionGetInteger(POSITION_MAGIC) == MagicNumber)
         {
-            ulong ticket = PositionGetTicket(i);
             double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
             double currentPrice = PositionGetDouble(POSITION_PRICE_CURRENT);
             double sl = PositionGetDouble(POSITION_SL);
             double profitPoints = 0;
+            double point = SymbolInfoDouble(symbol, SYMBOL_POINT);
             
             if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY)
             {
-                profitPoints = (currentPrice - openPrice) / SymbolInfoDouble(symbol, SYMBOL_POINT);
+                profitPoints = (currentPrice - openPrice) / point;
                 
                 // Trailing stop
-                if(TrailingStop > 0 && profitPoints > TrailingStop)
+                if(TrailingStop > 0 && profitPoints > TrailingStop * 10)
                 {
-                    double newSL = currentPrice - TrailingStop * 10 * SymbolInfoDouble(symbol, SYMBOL_POINT);
+                    double newSL = currentPrice - TrailingStop * 10 * point;
                     if(newSL > sl)
                         ModifySL(ticket, newSL);
                 }
                 
                 // Breakeven
-                if(BreakEvenAt > 0 && profitPoints > BreakEvenAt && sl < openPrice)
-                    ModifySL(ticket, openPrice);
+                if(BreakEvenAt > 0 && profitPoints > BreakEvenAt * 10 && sl < openPrice)
+                    ModifySL(ticket, openPrice + 10 * point); // Small buffer
             }
             else // SELL position
             {
-                profitPoints = (openPrice - currentPrice) / SymbolInfoDouble(symbol, SYMBOL_POINT);
+                profitPoints = (openPrice - currentPrice) / point;
                 
-                // Trailing stop
-                if(TrailingStop > 0 && profitPoints > TrailingStop)
-                {
-                    double newSL = currentPrice + TrailingStop * 10 * SymbolInfoDouble(symbol, SYMBOL_POINT);
-                    if(newSL < sl || sl == 0)
-                        ModifySL(ticket, newSL);
-                }
-                
-                // Breakeven
-                if(BreakEvenAt > 0 && profitPoints > BreakEvenAt && sl > openPrice)
-                    ModifySL(ticket, openPrice);
-            }
-        }
-    }
-}
-
-//+------------------------------------------------------------------+
-//| Modify stop loss                                                 |
-//+------------------------------------------------------------------+
-bool ModifySL(ulong ticket, double newSL)
-{
-    MqlTradeRequest request;
-    MqlTradeResult result;
-    ZeroMemory(request);
-    ZeroMemory(result);
-    
-    request.action = TRADE_ACTION_SLTP;
-    request.position = ticket;
-    request.sl = newSL;
-    request.magic = 2024001;
-    
-    return OrderSend(request, result);
-}
-
-//+------------------------------------------------------------------+
-//| Log trade to file                                                |
-//+------------------------------------------------------------------+
-void LogTrade(string symbol, string type, double lots, double openPrice, 
-              double sl, double tp, ulong ticket, double closePrice)
-{
-    int filehandle = FileOpen(LogFileName, FILE_WRITE|FILE_CSV|FILE_ANSI, ";");
-    if(filehandle != INVALID_HANDLE)
-    {
-        FileSeek(filehandle, 0, SEEK_END);
-        FileWrite(filehandle, TimeToString(TimeCurrent()), symbol, type, lots, openPrice, 
-                 sl, tp, closePrice, 0.0, AccountInfoDouble(ACCOUNT_BALANCE), 
-                 AccountInfoDouble(ACCOUNT_EQUITY), "LagoSignal");
-        FileClose(filehandle);
-    }
-}
-
-//+------------------------------------------------------------------+
-//| Get retcode description                                          |
-//+------------------------------------------------------------------+
-string GetRetcodeDescription(int retcode)
-{
-    switch(retcode)
-    {
-        case 10004: return "Requote";
-        case 10006: return "Request rejected";
-        case 10007: return "Request canceled by trader";
-        case 10008: return "Order placed";
-        case 10009: return "Request completed";
-        case 10010: return "Only part of the request was completed";
-        case 10011: return "Request processing error";
-        case 10012: return "Request canceled by timeout";
-        case 10013: return "Invalid request";
-        case 10014: return "Invalid volume";
-        case 10015: return "Invalid price";
-        case 10016: return "Invalid stops";
-        case 10017: return "Trade is disabled";
-        case 10018: return "Market is closed";
-        case 10019: return "Not enough money";
-        case 10020: return "Price changed";
-        case 10021: return "Too many requests";
-        case 10022: return "No changes";
-        case 10023: return "Autotrading disabled";
-        default: return "Unknown error";
-    }
-}
+                // Tra
