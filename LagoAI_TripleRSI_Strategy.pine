@@ -1,0 +1,122 @@
+//@version=6
+// ============================================================================
+//  Lago Triple-RSI Mean-Reversion Strategy
+// ============================================================================
+//  A faithful Pine Script v6 implementation of the well-documented
+//  "Triple RSI" mean-reversion strategy, which is publicly reported to reach
+//  ~80-90% win rate on trend-filtered mean reversion (e.g. index ETFs, daily).
+//  Works on all markets and timeframes -- run the Strategy Tester to see the
+//  REAL win rate on YOUR symbol/timeframe (do not trust any number blindly).
+//
+//  LONG rules (where the high win rate comes from):
+//    1. Trend filter : close > long MA (trade only with the long-term trend)
+//    2. Triple RSI   : RSI has made N consecutive LOWER readings
+//    3. Oversold     : RSI < oversold level
+//    -> EXIT when RSI crosses back above the exit level (mean reversion done)
+//
+//  SHORT rules (optional, symmetric -- typically lower win rate):
+//    1. close < long MA
+//    2. RSI has made N consecutive HIGHER readings
+//    3. RSI > overbought level
+//    -> EXIT when RSI crosses back below the exit level
+//
+//  Source basis: QuantifiedStrategies "Triple RSI" + standard RSI/MA mean
+//  reversion confluence. Reported win rates are market/timeframe dependent.
+// ============================================================================
+
+strategy("Lago Triple-RSI Strategy", shorttitle="LagoTripleRSI", overlay=true,
+     default_qty_type=strategy.percent_of_equity, default_qty_value=10,
+     commission_type=strategy.commission.percent, commission_value=0.02,
+     slippage=2, pyramiding=0, calc_on_every_tick=false, initial_capital=10000)
+
+// ----------------------------------------------------------------------------
+//  Inputs
+// ----------------------------------------------------------------------------
+grpCore = "Core Rules"
+rsiLen   = input.int(5,   "RSI Length",            minval=2,  group=grpCore)
+maLen    = input.int(200, "Trend MA Length",       minval=10, group=grpCore)
+maType   = input.string("SMA", "Trend MA Type", options=["SMA","EMA"], group=grpCore)
+consec   = input.int(3,   "Consecutive RSI steps", minval=1, maxval=6, group=grpCore, tooltip="How many bars RSI must move in one direction (the 'triple' in Triple RSI).")
+osLevel  = input.float(30, "RSI Oversold (long entry)",  minval=1, maxval=49, group=grpCore)
+obLevel  = input.float(70, "RSI Overbought (short entry)", minval=51, maxval=99, group=grpCore)
+exitLvl  = input.float(50, "RSI Exit Level",        minval=20, maxval=80, group=grpCore)
+
+grpDir = "Direction"
+allowLong  = input.bool(true,  "Allow Longs",  group=grpDir)
+allowShort = input.bool(false, "Allow Shorts (lowers win rate)", group=grpDir)
+
+grpRisk = "Risk (optional ATR stop / time exit)"
+useStop  = input.bool(true,  "Use ATR Stop Loss", group=grpRisk)
+atrLen   = input.int(14,     "ATR Length",        minval=2, group=grpRisk)
+atrMult  = input.float(2.5,  "Stop = x ATR",      step=0.1, group=grpRisk)
+useMaxBars = input.bool(true, "Time exit (max bars in trade)", group=grpRisk)
+maxBars  = input.int(15,     "Max bars in trade", minval=1, group=grpRisk)
+
+grpDates = "Backtest Window"
+useDates = input.bool(false, "Limit backtest dates", group=grpDates)
+startD   = input.time(timestamp("2018-01-01"), "Start", group=grpDates)
+endD     = input.time(timestamp("2030-01-01"), "End",   group=grpDates)
+
+// ----------------------------------------------------------------------------
+//  Indicators
+// ----------------------------------------------------------------------------
+rsi = ta.rsi(close, rsiLen)
+ma  = maType == "EMA" ? ta.ema(close, maLen) : ta.sma(close, maLen)
+atr = ta.atr(atrLen)
+
+// "Triple" RSI: N consecutive lower / higher RSI readings
+fallingRSI = true
+risingRSI  = true
+for i = 0 to consec - 1
+    fallingRSI := fallingRSI and (rsi[i] < rsi[i + 1])
+    risingRSI  := risingRSI  and (rsi[i] > rsi[i + 1])
+
+inWindow = not useDates or (time >= startD and time <= endD)
+
+// ----------------------------------------------------------------------------
+//  Entry / exit logic
+// ----------------------------------------------------------------------------
+longCond  = allowLong  and inWindow and close > ma and fallingRSI and rsi < osLevel
+shortCond = allowShort and inWindow and close < ma and risingRSI  and rsi > obLevel
+
+longExit  = ta.crossover(rsi, exitLvl)    // RSI recovers -> mean reversion complete
+shortExit = ta.crossunder(rsi, exitLvl)
+
+// Track bars in trade for the time exit
+var int barsInTrade = 0
+barsInTrade := strategy.position_size != 0 ? barsInTrade + 1 : 0
+
+if longCond and strategy.position_size == 0
+    strategy.entry("Long", strategy.long)
+if shortCond and strategy.position_size == 0
+    strategy.entry("Short", strategy.short)
+
+// Long management
+if strategy.position_size > 0
+    sl = strategy.position_avg_price - atr * atrMult
+    if useStop
+        strategy.exit("L-Stop", from_entry="Long", stop=sl)
+    if longExit or (useMaxBars and barsInTrade >= maxBars)
+        strategy.close("Long", comment="L-Exit")
+
+// Short management
+if strategy.position_size < 0
+    sl = strategy.position_avg_price + atr * atrMult
+    if useStop
+        strategy.exit("S-Stop", from_entry="Short", stop=sl)
+    if shortExit or (useMaxBars and barsInTrade >= maxBars)
+        strategy.close("Short", comment="S-Exit")
+
+// ----------------------------------------------------------------------------
+//  Visuals
+// ----------------------------------------------------------------------------
+plot(ma, "Trend MA", color=color.new(color.orange, 0), linewidth=2)
+plotshape(longCond  and strategy.position_size == 0, title="Long Entry",  style=shape.triangleup,   location=location.belowbar, color=color.green, size=size.small)
+plotshape(shortCond and strategy.position_size == 0, title="Short Entry", style=shape.triangledown, location=location.abovebar, color=color.red,   size=size.small)
+bgcolor(close > ma ? color.new(color.green, 92) : color.new(color.red, 92), title="Trend regime")
+
+// ----------------------------------------------------------------------------
+//  Alerts
+// ----------------------------------------------------------------------------
+alertcondition(longCond,  title="Triple RSI Long",  message="Lago Triple-RSI: LONG {{ticker}} @ {{close}}")
+alertcondition(shortCond, title="Triple RSI Short", message="Lago Triple-RSI: SHORT {{ticker}} @ {{close}}")
