@@ -1,0 +1,199 @@
+//@version=6
+// ============================================================================
+//  Lago AI Scalper — Adaptive Multi-Factor Scalping Indicator
+// ============================================================================
+//  Works on ALL markets: Forex, Crypto, Indices, Stocks, Commodities.
+//
+//  "AI" here = a transparent, on-chart machine-learning-style scoring engine.
+//  TradingView/Pine cannot run a trained neural network, so instead of faking
+//  one, this indicator implements a genuine ML approach you CAN run on a chart:
+//
+//    1. Feature engineering   -> momentum, trend, volatility, volume features
+//    2. Normalization         -> each feature mapped to a comparable scale
+//    3. Weighted linear model  -> features * tunable weights, summed (logit)
+//    4. Sigmoid activation     -> logit -> probability (0..100% confidence)
+//    5. Regime-adaptive gating -> thresholds adapt to current volatility
+//
+//  Output: BUY / SELL scalp signals only when the model's confidence clears an
+//  adaptive threshold, plus ATR-based Stop Loss / Take Profit suggestions.
+// ============================================================================
+
+indicator("Lago AI Scalper", shorttitle="LagoAI", overlay=true, max_labels_count=500)
+
+// ----------------------------------------------------------------------------
+//  Inputs
+// ----------------------------------------------------------------------------
+grpModel   = "AI Model"
+confThresh = input.float(65.0, "Min Signal Confidence (%)", minval=50, maxval=95, step=1, group=grpModel, tooltip="Only fire a signal when model confidence is above this. Higher = fewer, higher-quality signals.")
+adaptive   = input.bool(true,  "Adaptive Threshold (volatility-aware)", group=grpModel, tooltip="Raise the confidence bar automatically in high-volatility regimes.")
+useHTF     = input.bool(true,  "Higher-Timeframe Trend Filter", group=grpModel)
+htfRes     = input.timeframe("15", "Higher Timeframe", group=grpModel)
+
+grpFeat = "Feature Periods"
+rsiLen   = input.int(7,  "RSI Length (fast scalp)", minval=2, group=grpFeat)
+emaFast  = input.int(8,  "EMA Fast", minval=1, group=grpFeat)
+emaSlow  = input.int(21, "EMA Slow", minval=2, group=grpFeat)
+stochLen = input.int(14, "Stochastic Length", minval=2, group=grpFeat)
+atrLen   = input.int(14, "ATR Length", minval=2, group=grpFeat)
+momLen   = input.int(10, "Momentum Length", minval=1, group=grpFeat)
+
+grpW = "Feature Weights (model)"
+wTrend = input.float(1.4, "Weight: Trend (EMA)",      step=0.1, group=grpW)
+wMom   = input.float(1.2, "Weight: Momentum",          step=0.1, group=grpW)
+wRsi   = input.float(1.0, "Weight: RSI",               step=0.1, group=grpW)
+wStoch = input.float(0.8, "Weight: Stochastic",        step=0.1, group=grpW)
+wMacd  = input.float(1.1, "Weight: MACD",              step=0.1, group=grpW)
+wVol   = input.float(0.7, "Weight: Volume/Volatility", step=0.1, group=grpW)
+wHtf   = input.float(1.3, "Weight: HTF Trend",         step=0.1, group=grpW)
+
+grpRisk = "Risk (ATR-based)"
+slMult = input.float(1.2, "Stop Loss  (x ATR)", step=0.1, group=grpRisk)
+tpMult = input.float(1.8, "Take Profit (x ATR)", step=0.1, group=grpRisk)
+
+grpViz = "Visuals"
+showSLTP = input.bool(true, "Show SL/TP labels", group=grpViz)
+showDash = input.bool(true, "Show dashboard",    group=grpViz)
+showBg   = input.bool(true, "Confidence background tint", group=grpViz)
+
+// ----------------------------------------------------------------------------
+//  Helpers
+// ----------------------------------------------------------------------------
+// Sigmoid -> squashes any real number into 0..1 (the model "activation").
+sigmoid(x) => 1.0 / (1.0 + math.exp(-x))
+
+// Map a value from [lo, hi] into [-1, +1] (feature normalization).
+norm(v, lo, hi) =>
+    mid = (hi + lo) / 2.0
+    half = (hi - lo) / 2.0
+    half == 0 ? 0.0 : math.max(-1.0, math.min(1.0, (v - mid) / half))
+
+// ----------------------------------------------------------------------------
+//  Feature engineering
+// ----------------------------------------------------------------------------
+emaF = ta.ema(close, emaFast)
+emaS = ta.ema(close, emaSlow)
+atr  = ta.atr(atrLen)
+
+// 1) Trend feature: normalized EMA spread (scaled by ATR so it's market-agnostic)
+fTrend = norm((emaF - emaS) / (atr == 0 ? syminfo.mintick : atr), -2.0, 2.0)
+
+// 2) Momentum feature: rate of change, ATR-normalized
+mom    = close - close[momLen]
+fMom   = norm(mom / (atr == 0 ? syminfo.mintick : atr), -2.5, 2.5)
+
+// 3) RSI feature: centered around 50
+rsi    = ta.rsi(close, rsiLen)
+fRsi   = norm(rsi, 30, 70)
+
+// 4) Stochastic feature
+k      = ta.stoch(close, high, low, stochLen)
+fStoch = norm(k, 20, 80)
+
+// 5) MACD histogram feature
+[macdLine, signalLine, _hist] = ta.macd(close, 12, 26, 9)
+macdH  = macdLine - signalLine
+fMacd  = norm(macdH / (atr == 0 ? syminfo.mintick : atr), -1.0, 1.0)
+
+// 6) Volume / volatility feature: is volume above its average AND price expanding?
+volOk   = na(volume) ? 0.0 : (volume > ta.sma(volume, 20) ? 1.0 : -0.3)
+atrRise = atr > ta.sma(atr, atrLen) ? 0.5 : -0.2
+fVol    = norm(volOk + atrRise, -1.0, 1.5)
+
+// 7) Higher-timeframe trend feature
+htfEmaF = request.security(syminfo.tickerid, htfRes, ta.ema(close, emaFast), lookahead=barmerge.lookahead_off)
+htfEmaS = request.security(syminfo.tickerid, htfRes, ta.ema(close, emaSlow), lookahead=barmerge.lookahead_off)
+fHtf    = useHTF ? (htfEmaF > htfEmaS ? 1.0 : -1.0) : 0.0
+
+// ----------------------------------------------------------------------------
+//  Model: weighted linear combination -> logit -> sigmoid -> confidence
+// ----------------------------------------------------------------------------
+logit = wTrend * fTrend +
+        wMom   * fMom   +
+        wRsi   * fRsi   +
+        wStoch * fStoch +
+        wMacd  * fMacd  +
+        wVol   * fVol   +
+        wHtf   * fHtf
+
+// Probability that the next move is UP (0..1), then to a -100..+100 score.
+pUp        = sigmoid(logit)
+confidence = math.abs(pUp - 0.5) * 200.0   // 0 = no edge, 100 = max edge
+bias       = pUp >= 0.5 ? 1 : -1           // +1 long bias, -1 short bias
+
+// ----------------------------------------------------------------------------
+//  Adaptive threshold (volatility regime aware)
+// ----------------------------------------------------------------------------
+volRegime    = atr / ta.sma(atr, 50)                  // >1 = elevated volatility
+dynThreshold = adaptive ? math.min(95.0, confThresh + math.max(0.0, (volRegime - 1.0) * 20.0)) : confThresh
+
+// ----------------------------------------------------------------------------
+//  Signal logic (one signal per direction change, no repaint on closed bars)
+// ----------------------------------------------------------------------------
+longRaw  = bias > 0 and confidence >= dynThreshold
+shortRaw = bias < 0 and confidence >= dynThreshold
+
+var int lastSig = 0   // 1 long, -1 short, 0 none
+longSig  = longRaw  and lastSig != 1
+shortSig = shortRaw and lastSig != -1
+if longSig
+    lastSig := 1
+if shortSig
+    lastSig := -1
+
+// ----------------------------------------------------------------------------
+//  Risk levels (ATR based)
+// ----------------------------------------------------------------------------
+longSL  = close - atr * slMult
+longTP  = close + atr * tpMult
+shortSL = close + atr * slMult
+shortTP = close - atr * tpMult
+
+// ----------------------------------------------------------------------------
+//  Plotting
+// ----------------------------------------------------------------------------
+plot(emaF, "EMA Fast", color=color.new(color.aqua, 30), linewidth=1)
+plot(emaS, "EMA Slow", color=color.new(color.orange, 30), linewidth=1)
+
+plotshape(longSig,  title="BUY",  style=shape.labelup,   location=location.belowbar, color=color.new(color.green, 0), text="BUY",  textcolor=color.white, size=size.small)
+plotshape(shortSig, title="SELL", style=shape.labeldown, location=location.abovebar, color=color.new(color.red, 0),   text="SELL", textcolor=color.white, size=size.small)
+
+if showSLTP and longSig
+    label.new(bar_index, longTP, "TP " + str.tostring(longTP, format.mintick), color=color.new(color.green, 80), textcolor=color.green, style=label.style_label_left, size=size.tiny)
+    label.new(bar_index, longSL, "SL " + str.tostring(longSL, format.mintick), color=color.new(color.red, 80),   textcolor=color.red,   style=label.style_label_left, size=size.tiny)
+if showSLTP and shortSig
+    label.new(bar_index, shortTP, "TP " + str.tostring(shortTP, format.mintick), color=color.new(color.green, 80), textcolor=color.green, style=label.style_label_left, size=size.tiny)
+    label.new(bar_index, shortSL, "SL " + str.tostring(shortSL, format.mintick), color=color.new(color.red, 80),   textcolor=color.red,   style=label.style_label_left, size=size.tiny)
+
+bgcol = showBg ? (bias > 0 ? color.new(color.green, math.max(70, 100 - int(confidence))) : color.new(color.red, math.max(70, 100 - int(confidence)))) : na
+bgcolor(bgcol, title="Confidence tint")
+
+// ----------------------------------------------------------------------------
+//  Dashboard
+// ----------------------------------------------------------------------------
+if showDash and barstate.islast
+    var table dash = table.new(position.top_right, 2, 6, border_width=1)
+    dirTxt = bias > 0 ? "LONG" : "SHORT"
+    dirCol = bias > 0 ? color.green : color.red
+    table.cell(dash, 0, 0, "Lago AI Scalper", text_color=color.white, bgcolor=color.new(color.blue, 0))
+    table.cell(dash, 1, 0, syminfo.ticker + " " + timeframe.period, text_color=color.white, bgcolor=color.new(color.blue, 0))
+    table.cell(dash, 0, 1, "Bias",        text_color=color.gray)
+    table.cell(dash, 1, 1, dirTxt,        text_color=dirCol)
+    table.cell(dash, 0, 2, "Confidence",  text_color=color.gray)
+    table.cell(dash, 1, 2, str.tostring(confidence, "#.0") + "%", text_color=confidence >= dynThreshold ? color.green : color.gray)
+    table.cell(dash, 0, 3, "Threshold",   text_color=color.gray)
+    table.cell(dash, 1, 3, str.tostring(dynThreshold, "#.0") + "%", text_color=color.white)
+    table.cell(dash, 0, 4, "Vol regime",  text_color=color.gray)
+    table.cell(dash, 1, 4, str.tostring(volRegime, "#.00") + "x", text_color=volRegime > 1.2 ? color.orange : color.white)
+    table.cell(dash, 0, 5, "HTF trend",   text_color=color.gray)
+    table.cell(dash, 1, 5, fHtf > 0 ? "Up" : (fHtf < 0 ? "Down" : "Off"), text_color=fHtf > 0 ? color.green : (fHtf < 0 ? color.red : color.gray))
+
+// ----------------------------------------------------------------------------
+//  Alerts
+// ----------------------------------------------------------------------------
+alertcondition(longSig,  title="Lago AI BUY",  message="Lago AI Scalper: BUY {{ticker}} @ {{close}}")
+alertcondition(shortSig, title="Lago AI SELL", message="Lago AI Scalper: SELL {{ticker}} @ {{close}}")
+
+if longSig
+    alert("Lago AI Scalper BUY " + syminfo.ticker + " @ " + str.tostring(close, format.mintick) + " | Conf " + str.tostring(confidence, "#.0") + "%", alert.freq_once_per_bar_close)
+if shortSig
+    alert("Lago AI Scalper SELL " + syminfo.ticker + " @ " + str.tostring(close, format.mintick) + " | Conf " + str.tostring(confidence, "#.0") + "%", alert.freq_once_per_bar_close)
